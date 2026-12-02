@@ -1,0 +1,76 @@
+name: uBench TPU v7x Benchmark
+run-name: "ubench-v7x:${{ inputs.guide || 'pd-disaggregation' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      guide:
+        description: "Allowlisted llm-d benchmark guide"
+        required: true
+        default: "pd-disaggregation"
+        type: choice
+        options:
+          - pd-disaggregation
+          - inference-scheduling
+          - precise-prefix-cache-routing
+          - tiered-prefix-cache
+          - tiered-prefix-cache-shared
+
+permissions:
+  contents: read
+
+jobs:
+  run-ubench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 420
+    steps:
+      - name: Authenticate read-only status reader
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Wait for internal uBench result (PASS/FAIL)
+        env:
+          BUCKET: ${{ secrets.UBENCH_STATUS_BUCKET }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BUCKET="${BUCKET#gs://}"
+          if [ -z "${BUCKET}" ]; then
+            echo "ERROR: UBENCH_STATUS_BUCKET secret is empty."
+            exit 1
+          fi
+          gcloud auth list --format='value(account)' || true
+          STATUS_URI="gs://${BUCKET}/${RUN_ID}.json"
+          LAST_STATUS="WAITING_FOR_PICKUP"
+          echo "Waiting for internal bridge to pick up run ${RUN_ID}..."
+
+          for _ in $(seq 1 780); do
+            if BODY=$(gcloud storage cat "${STATUS_URI}" 2>/tmp/gcs_err.txt); then
+              STATUS=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status","UNKNOWN"))' "${BODY}")
+              if [ "${STATUS}" != "${LAST_STATUS}" ]; then
+                echo "$(date -u +%H:%M:%SZ) Status: ${STATUS}"
+                LAST_STATUS="${STATUS}"
+              fi
+              if [ "${STATUS}" = "PASS" ]; then
+                echo "uBench benchmark PASSED."
+                exit 0
+              elif [ "${STATUS}" = "FAIL" ]; then
+                echo "uBench benchmark FAILED."
+                exit 1
+              fi
+            else
+              if ! grep -qiE 'not found|matched no objects|404' /tmp/gcs_err.txt; then
+                echo "ERROR reading status object:"
+                cat /tmp/gcs_err.txt
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
+
+          echo "Timed out waiting for uBench status."
+          exit 1
